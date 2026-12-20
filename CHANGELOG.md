@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Save decryption is now built into the app instead of running a separate executable
+- The updater no longer offers pre-releases
+- Dependency updates
+
 ## v2.12.1
 
 - Fixed updater crash

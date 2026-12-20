@@ -1,70 +1,144 @@
-# totally not stolen from https://github.com/pterodactyl/wings/blob/develop/.github/workflows/release.yaml
+# How to release:
+#   1. Add entries under "## Unreleased" in CHANGELOG.md as changes land.
+#   2. Actions > Release > Run workflow, and pick how to bump the version.
+#
+# Nothing is public until the last step. If a run fails, start it again with the same options.
+# Pre-releases are numbered -rc.1, -rc.2, ... and leave the "Unreleased" entries in place.
 
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      prerelease:
+        description: Pre-release (not offered by the updater)
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   release:
-    name: Release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
-      contents: write # write is required to create releases and push.
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PRERELEASE: ${{ inputs.prerelease }}
 
     steps:
-      - name: Code checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Require master
+        if: github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::Releases can only be made from master"
+          exit 1
 
-      - name: Setup Go
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Work out version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          last=$(git tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+          IFS=. read -r major minor patch <<< "${last#v}"
+          case "$BUMP" in
+            major) tag=v$((major + 1)).0.0 ;;
+            minor) tag=v$major.$((minor + 1)).0 ;;
+            patch) tag=v$major.$minor.$((patch + 1)) ;;
+          esac
+          if [ "$PRERELEASE" = true ]; then
+            rc=$(git tag -l "$tag-rc.*" | sed 's/.*-rc\.//' | sort -n | tail -n 1)
+            tag=$tag-rc.$((${rc:-0} + 1))
+          fi
+          echo "$last -> $tag"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Collect release notes
+        run: |
+          section() { awk -v h="## $1" '$0 == h { f = 1; next } /^## / { f = 0 } f' CHANGELOG.md | sed '/./,$!d'; }
+          # The version's own section already exists when an earlier run failed after updating the changelog
+          notes=$(section "$TAG")
+          [ -n "$notes" ] || notes=$(section Unreleased)
+          if [ -z "$notes" ]; then
+            echo "::error::Nothing under '## Unreleased' in CHANGELOG.md"
+            exit 1
+          fi
+          printf '%s\n' "$notes" > "$RUNNER_TEMP/notes.md"
+
+      - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.26.4"
+          go-version-file: go.mod
+          cache: false
 
-      - name: Build release binaries
+      - name: Build
         env:
           CGO_ENABLED: 0
-          REF: ${{ github.ref }}
           GOOS: windows
           GOARCH: amd64
-        run: go build -o out/tpc.exe -v  -trimpath -ldflags="-s -w -X github.com/djohts/tpc-truckersmp/constants.APP_VERSION=${REF:11}" github.com/djohts/tpc-truckersmp
-
-      - name: Extract changelog
-        env:
-          REF: ${{ github.ref }}
         run: |
-          sed -n "/^## ${REF:10}/,/^## /{/^## /b;p}" CHANGELOG.md > ./RELEASE_CHANGELOG
+          go build -o out/tpc.exe -v -trimpath -ldflags="-s -w -X github.com/djohts/tpc-truckersmp/constants.APP_VERSION=${TAG#v}" .
+          cd out
+          sha256sum tpc.exe > checksums.txt
+          printf '\n#### SHA256 Checksum\n```\n%s\n```\n' "$(cat checksums.txt)" >> "$RUNNER_TEMP/notes.md"
 
-      - name: Create checksum and add to changelog
+      - name: Move "Unreleased" under the new version
+        if: ${{ !inputs.prerelease }}
+        # master only takes changes through pull requests, so this opens one and merges it
         run: |
-          SUM=`cd out && sha256sum tpc.exe`
-          echo -e "\n#### SHA256 Checksum\n\`\`\`\n$SUM\n\`\`\`\n" >> ./RELEASE_CHANGELOG
-          echo -e "$SUM" > checksums.txt
+          if grep -qx "## $TAG" CHANGELOG.md; then
+            echo "CHANGELOG.md already has $TAG"
+            exit 0
+          fi
 
-      - name: Create release branch
-        env:
-          REF: ${{ github.ref }}
+          branch=changelog/$TAG
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          sed -i "s/^## Unreleased$/&\n\n## $TAG/" CHANGELOG.md
+          git commit -m "docs: changelog for $TAG" CHANGELOG.md
+          git push --force origin "$branch"
+          if [ -z "$(gh pr list --head "$branch" --json number --jq '.[].number')" ]; then
+            gh pr create --base master --head "$branch" --title "docs: changelog for $TAG" --body "Moves the unreleased entries under $TAG."
+          fi
+
+          # GitHub needs a moment to work out whether a new PR is mergeable
+          merged=
+          for _ in 1 2 3 4 5; do
+            sleep 5
+            if gh pr merge "$branch" --squash; then merged=1; break; fi
+          done
+          if [ -z "$merged" ]; then
+            echo "::error::Could not merge the changelog PR"
+            exit 1
+          fi
+
+          git fetch origin master
+          if ! git diff --quiet HEAD FETCH_HEAD; then
+            echo "::error::master changed during the release, so the build is out of date; run the workflow again"
+            exit 1
+          fi
+          git checkout --detach FETCH_HEAD
+
+      - name: Publish release
+        # gh uploads the files to a draft first and publishes it once they are all there
         run: |
-          BRANCH=release/${REF:10}
-          git config --local user.email "admin@proxied.host"
-          git config --local user.name "automated djoh"
-          git checkout -b $BRANCH
-          git push -u origin $BRANCH
-          sed -i "s/APP_VERSION = \".*\"/APP_VERSION = \"${REF:11}\"/" constants/constants.go
-          git add constants/constants.go
-          git commit -m "bump version for release"
-          git push
-
-      - name: Create release
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          draft: true
-          prerelease: ${{ contains(github.ref, 'rc') || contains(github.ref, 'beta') || contains(github.ref, 'alpha') }}
-          body_path: ./RELEASE_CHANGELOG
-          files: |
-            out/*
-            checksums.txt
+          flags=()
+          [ "$PRERELEASE" != true ] || flags+=(--prerelease)
+          gh release create "$TAG" out/tpc.exe out/checksums.txt --target "$(git rev-parse HEAD)" \
+            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"

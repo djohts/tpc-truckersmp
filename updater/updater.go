@@ -155,16 +155,13 @@ func getLatestRelease() (*github.RepositoryRelease, error) {
 	if err != nil {
 		return nil, err
 	}
-	releases, _, err := client.Repositories.ListReleases(context.Background(), "djohts", "tpc-truckersmp", nil)
+	// GitHub leaves drafts and pre-releases out of "latest"
+	release, _, err := client.Repositories.GetLatestRelease(context.Background(), "djohts", "tpc-truckersmp")
 	if err != nil {
 		return nil, err
 	}
 
-	if len(releases) == 0 {
-		return nil, nil
-	}
-
-	return releases[0], nil
+	return release, nil
 }
 
 type progressWriter struct {
