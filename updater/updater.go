@@ -1,6 +1,8 @@
+// Package updater finds newer releases on GitHub and installs them over the running executable.
 package updater
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -8,182 +10,190 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
 
-	"charm.land/bubbles/v2/progress"
-	tea "charm.land/bubbletea/v2"
-	"charm.land/log/v2"
 	"github.com/coreos/go-semver/semver"
-	"github.com/djohts/tpc-truckersmp/constants"
-	"github.com/djohts/tpc-truckersmp/utils"
 	"github.com/google/go-github/v93/github"
 )
 
-var p *tea.Program
+const (
+	owner = "djohts"
+	repo  = "tpc-truckersmp"
+	asset = "tpc.exe"
 
-func CheckUpdates() (bool, string, error) {
-	if constants.APP_VERSION == "dev" {
-		return false, "", nil
-	}
+	checkTimeout = 10 * time.Second
+)
 
-	release, err := getLatestRelease()
-	if err != nil {
-		return false, "", err
-	}
-
-	needsUpdate := semver.New(constants.APP_VERSION).LessThan(*semver.New(release.TagName[1:]))
-
-	return needsUpdate, release.TagName, nil
+// Release is a published version and its notes.
+type Release struct {
+	Tag   string
+	Notes string
 }
 
-func UpdateSelf() (bool, error) {
-	release, err := getLatestRelease()
-	if err != nil {
-		return false, err
-	}
+// Update describes how to get from the running version to the latest one.
+type Update struct {
+	Current string
+	// Releases holds every release newer than the running version, newest first.
+	Releases []Release
 
-	asset := utils.FindOne(release.Assets, func(asset **github.ReleaseAsset) bool {
-		return *(*asset).Name == "tpc.exe"
-	})
-	if asset == nil {
-		return false, errors.New("executable file not found in release")
-	}
-
-	log.Info("Downloading latest version...")
-	filename := "tpc-" + release.TagName + ".exe"
-	err = DownloadFile(*(*asset).BrowserDownloadURL, filename)
-	if err != nil {
-		return false, errors.New("failed to download latest version: " + err.Error())
-	}
-
-	log.Info("Verifying checksum...")
-	checksumAsset := utils.FindOne(release.Assets, func(asset **github.ReleaseAsset) bool {
-		return *(*asset).Name == "checksums.txt"
-	})
-	if checksumAsset == nil {
-		return false, errors.New("checksum file not found in release")
-	}
-
-	checksumBytes := make([]byte, 64)
-	resp, err := http.Get(*(*checksumAsset).BrowserDownloadURL)
-	if err != nil {
-		return false, errors.New("failed to download checksum file: " + err.Error())
-	}
-	defer resp.Body.Close()
-	_, err = resp.Body.Read(checksumBytes)
-	if err != nil {
-		return false, errors.New("failed to read checksum data: " + err.Error())
-	}
-
-	file, err := os.Open(filename)
-	if err != nil {
-		return false, errors.New("failed to open downloaded file: " + err.Error())
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, file); err != nil {
-		return false, errors.New("failed to read file for checksum: " + err.Error())
-	}
-	file.Close()
-	if fmt.Sprintf("%x", h.Sum(nil)) != string(checksumBytes) {
-		return false, fmt.Errorf("checksum mismatch. expected: %s, got: %x", checksumBytes, h.Sum(nil))
-	}
-
-	log.Info("Applying update...")
-	if err := ApplyUpdate(file); err != nil {
-		return false, errors.New("failed to apply update: " + err.Error())
-	}
-
-	return true, nil
+	url    string
+	digest string
+	size   int64
 }
 
-func ApplyUpdate(file *os.File) error {
-	executablePath, err := os.Executable()
-	if err != nil {
-		return errors.New("failed to get executable path: " + err.Error())
-	}
+// Latest is the tag this update installs.
+func (u *Update) Latest() string { return u.Releases[0].Tag }
 
-	if err := os.Rename(executablePath, "tpc-"+constants.APP_VERSION+"-old.exe"); err != nil {
-		return errors.New("failed to rename old executable: " + err.Error())
-	}
-	if err := os.Rename(file.Name(), executablePath); err != nil {
-		return errors.New("failed to rename new executable: " + err.Error())
-	}
-
-	return nil
-}
-
-func DownloadFile(url, filename string) error {
-	res, err := http.Get(url)
-	if err != nil {
-		return errors.New("failed to download file: " + err.Error())
-	}
-	defer res.Body.Close()
-
-	file, err := os.Create(filename)
-	if err != nil {
-		return errors.New("failed to create file: " + err.Error())
-	}
-	defer file.Close()
-
-	pw := &progressWriter{
-		total:  int(res.ContentLength),
-		file:   file,
-		reader: res.Body,
-		onProgress: func(ratio float64) {
-			p.Send(progressMsg(ratio))
-		},
-	}
-
-	m := model{
-		pw:       pw,
-		progress: progress.New(progress.WithDefaultBlend()),
-	}
-	// Start Bubble Tea
-	p = tea.NewProgram(m)
-
-	// Start the download
-	go pw.Start()
-
-	if _, err := p.Run(); err != nil {
-		return errors.New("failed to run program: " + err.Error())
-	}
-
-	return nil
-}
-
-func getLatestRelease() (*github.RepositoryRelease, error) {
+// Check looks up the latest release. The update is nil when current is already up to date.
+func Check(ctx context.Context, current string) (latest string, update *Update, err error) {
 	client, err := github.NewClient()
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	// GitHub leaves drafts and pre-releases out of "latest"
-	release, _, err := client.Repositories.GetLatestRelease(context.Background(), "djohts", "tpc-truckersmp")
+	return check(ctx, client, current)
+}
+
+func check(ctx context.Context, client *github.Client, current string) (string, *Update, error) {
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+
+	installed, err := semver.NewVersion(current)
 	if err != nil {
-		return nil, err
+		return "", nil, fmt.Errorf("invalid app version %q: %w", current, err)
 	}
 
-	return release, nil
+	list, _, err := client.Repositories.ListReleases(ctx, owner, repo, &github.ListOptions{PerPage: 100})
+	if err != nil {
+		return "", nil, err
+	}
+
+	type candidate struct {
+		version *semver.Version
+		release *github.RepositoryRelease
+	}
+	var stable []candidate
+	for _, r := range list {
+		version, err := semver.NewVersion(strings.TrimPrefix(r.TagName, "v"))
+		if err != nil || r.Draft || r.Prerelease {
+			continue
+		}
+		stable = append(stable, candidate{version, r})
+	}
+	if len(stable) == 0 {
+		return "", nil, errors.New("no releases found")
+	}
+	slices.SortFunc(stable, func(a, b candidate) int { return b.version.Compare(*a.version) })
+
+	latest := stable[0].release
+	update := &Update{Current: "v" + current}
+	for _, c := range stable {
+		if installed.LessThan(*c.version) {
+			// Releases up to v2.12.1 end their notes with a checksum block
+			notes, _, _ := strings.Cut(c.release.GetBody(), "#### SHA256 Checksum")
+			update.Releases = append(update.Releases, Release{Tag: c.release.TagName, Notes: strings.TrimSpace(notes)})
+		}
+	}
+	if len(update.Releases) == 0 {
+		return latest.TagName, nil, nil
+	}
+
+	for _, a := range latest.Assets {
+		if a.GetName() == asset {
+			update.url = a.GetBrowserDownloadURL()
+			update.digest = a.GetDigest()
+			update.size = int64(a.GetSize())
+		}
+	}
+	return latest.TagName, update, nil
+}
+
+// Install downloads the latest release, verifies it and swaps it in for the running executable.
+// The old executable is kept next to it. progress is called with a value from 0 to 1.
+func (u *Update) Install(ctx context.Context, progress func(float64)) error {
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("failed to find the running executable: %w", err)
+	}
+	dir := filepath.Dir(executable)
+	downloaded := filepath.Join(dir, "tpc-"+u.Latest()+".exe")
+
+	if err := u.download(ctx, downloaded, progress); err != nil {
+		os.Remove(downloaded)
+		return err
+	}
+	if err := replace(executable, downloaded, filepath.Join(dir, "tpc-"+strings.TrimPrefix(u.Current, "v")+"-old.exe")); err != nil {
+		os.Remove(downloaded)
+		return err
+	}
+	return nil
+}
+
+func (u *Update) download(ctx context.Context, path string, progress func(float64)) error {
+	if u.url == "" {
+		return fmt.Errorf("%s has no %s", u.Latest(), asset)
+	}
+	want, ok := strings.CutPrefix(u.digest, "sha256:")
+	if !ok {
+		return fmt.Errorf("%s has no checksum", u.Latest())
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.url, nil)
+	if err != nil {
+		return err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to download: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("failed to download: server answered %s", res.Status)
+	}
+
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	hash := sha256.New()
+	counter := &progressWriter{total: u.size, report: progress}
+	_, err = io.Copy(io.MultiWriter(file, hash, counter), res.Body)
+	if err := cmp.Or(err, file.Close()); err != nil {
+		return fmt.Errorf("failed to download: %w", err)
+	}
+
+	if got := fmt.Sprintf("%x", hash.Sum(nil)); got != want {
+		return fmt.Errorf("checksum mismatch: expected %s, got %s", want, got)
+	}
+	return ctx.Err()
+}
+
+// replace moves downloaded over executable, keeping the original at backup.
+func replace(executable, downloaded, backup string) error {
+	if err := os.Rename(executable, backup); err != nil {
+		return fmt.Errorf("failed to move the old version away: %w", err)
+	}
+	if err := os.Rename(downloaded, executable); err != nil {
+		err = fmt.Errorf("failed to move the new version in: %w", err)
+		if restoreErr := os.Rename(backup, executable); restoreErr != nil {
+			return errors.Join(err, fmt.Errorf("failed to restore the old version, it is at %s: %w", backup, restoreErr))
+		}
+		return err
+	}
+	return nil
 }
 
 type progressWriter struct {
-	total      int
-	downloaded int
-	file       *os.File
-	reader     io.Reader
-	onProgress func(float64)
+	total, done int64
+	report      func(float64)
 }
 
-func (pw *progressWriter) Start() {
-	// TeeReader calls pw.Write() each time a new response is received
-	_, err := io.Copy(pw.file, io.TeeReader(pw.reader, pw))
-	if err != nil {
-		p.Send(progressErrMsg{err})
-	}
-}
-
-func (pw *progressWriter) Write(p []byte) (int, error) {
-	pw.downloaded += len(p)
-	if pw.total > 0 && pw.onProgress != nil {
-		pw.onProgress(float64(pw.downloaded) / float64(pw.total))
+func (w *progressWriter) Write(p []byte) (int, error) {
+	w.done += int64(len(p))
+	if w.total > 0 {
+		w.report(min(float64(w.done)/float64(w.total), 1))
 	}
 	return len(p), nil
 }

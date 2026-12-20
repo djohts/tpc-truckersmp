@@ -1,12 +1,10 @@
 package utils
 
 import (
-	"bufio"
 	"fmt"
 	"os"
 	"strings"
 
-	"charm.land/log/v2"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -40,29 +38,6 @@ func GetDocumentsPath() (string, error) {
 	path = strings.TrimSpace(path)
 
 	return path, nil
-}
-
-func HandleError(err error) {
-	if err != nil {
-		log.Helper()
-		log.Error("Fatal error, stop working!")
-		log.Error(err)
-
-		fmt.Printf("Press Enter to exit...")
-		bufio.NewReader(os.Stdin).ReadBytes('\n')
-
-		os.Exit(1)
-	}
-}
-
-func FindOne[T any](slice []T, filter func(*T) bool) (element *T) {
-	for i := range slice {
-		if filter(&slice[i]) {
-			return &slice[i]
-		}
-	}
-
-	return nil
 }
 
 func Filter[T any](slice []T, filter func(*T) bool) []*T {
