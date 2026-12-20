@@ -120,7 +120,7 @@ jobs:
           merged=
           for _ in 1 2 3 4 5; do
             sleep 5
-            if gh pr merge "$branch" --squash; then merged=1; break; fi
+            if gh pr merge "$branch" --squash --admin; then merged=1; break; fi
           done
           if [ -z "$merged" ]; then
             echo "::error::Could not merge the changelog PR"
