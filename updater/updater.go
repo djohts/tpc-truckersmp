@@ -30,9 +30,9 @@ func CheckUpdates() (bool, string, error) {
 		return false, "", err
 	}
 
-	needsUpdate := semver.New(constants.APP_VERSION).LessThan(*semver.New((*release.TagName)[1:]))
+	needsUpdate := semver.New(constants.APP_VERSION).LessThan(*semver.New(release.TagName[1:]))
 
-	return needsUpdate, *release.TagName, nil
+	return needsUpdate, release.TagName, nil
 }
 
 func UpdateSelf() (bool, error) {
@@ -49,7 +49,7 @@ func UpdateSelf() (bool, error) {
 	}
 
 	log.Info("Downloading latest version...")
-	filename := "tpc-" + *release.TagName + ".exe"
+	filename := "tpc-" + release.TagName + ".exe"
 	err = DownloadFile(*(*asset).BrowserDownloadURL, filename)
 	if err != nil {
 		return false, errors.New("failed to download latest version: " + err.Error())
