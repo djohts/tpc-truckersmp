@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v2.13.0
+
 - The app now runs in a full-window interface with a scrollable log
 - Updates are checked in the background, and list everything that changed since your version
 - Fixed failed updates sometimes leaving you without `tpc.exe`
