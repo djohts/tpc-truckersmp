@@ -30,6 +30,10 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      - name: Test
+        # The other packages only build for Windows
+        run: go test ./updater ./tui
+
       - name: Build
         env:
           CGO_ENABLED: 0

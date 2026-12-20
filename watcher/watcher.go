@@ -27,32 +27,38 @@ var (
 	keyboard *sendkeys.KBWrap
 )
 
-func Init() {
+// Run watches the saves and blocks until something goes wrong.
+func Run() error {
 	if config.Get().Auto {
 		addCamsWatchers()
 
 		var err error
 		keyboard, err = sendkeys.NewKBWrapWithOptions()
-		utils.HandleError(err)
+		if err != nil {
+			return err
+		}
 	}
 
-	err := getProfileList()
-	utils.HandleError(err)
+	if err := getProfileList(); err != nil {
+		return err
+	}
 	if len(profileList) == 0 {
-		utils.HandleError(errors.New("no local profiles found"))
+		return errors.New("no local profiles found")
 	}
 
 	addSaveWatchers()
 
 	watch, err := fsnotify.NewWatcher()
-	utils.HandleError(err)
+	if err != nil {
+		return err
+	}
 	defer watch.Close()
 
-	err = addPathToWatch(watch)
-	utils.HandleError(err)
+	if err := addPathToWatch(watch); err != nil {
+		return err
+	}
 
-	go watchFiles(watch)
-	select {}
+	return watchFiles(watch)
 }
 
 func addCamsWatchers() {
@@ -186,7 +192,7 @@ func addPathToWatch(watch *fsnotify.Watcher) error {
 	return nil
 }
 
-func watchFiles(watch *fsnotify.Watcher) {
+func watchFiles(watch *fsnotify.Watcher) error {
 	for {
 		select {
 		case ev := <-watch.Events:
@@ -222,22 +228,23 @@ func watchFiles(watch *fsnotify.Watcher) {
 					flushWatch := stopwatch.Start()
 					done, err := flushChange(filepath.Join(ev.Name, "game.sii"))
 					flushWatch.Stop()
-					utils.HandleError(err)
+					if err != nil {
+						return err
+					}
 
 					if done {
 						log.Infof("Updated %s (%dms)", utils.FormatPath(filepath.Join(ev.Name, "game.sii"), constants.DocumentsPath), flushWatch.Milliseconds().Nanoseconds())
 					}
 				case "cams.txt":
-					err := keyboard.Type(config.Get().Keybinds.Quicksave)
-					utils.HandleError(err)
+					if err := keyboard.Type(config.Get().Keybinds.Quicksave); err != nil {
+						return err
+					}
 					log.Info("Detected cams.txt update, sending quicksave keybind")
 				}
 			}
 
 		case err := <-watch.Errors:
-			{
-				utils.HandleError(err)
-			}
+			return err
 		}
 	}
 }

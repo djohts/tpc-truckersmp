@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The app now runs in a full-window interface with a scrollable log
+- Updates are checked in the background, and list everything that changed since your version
+- Fixed failed updates sometimes leaving you without `tpc.exe`
+- Download problems during an update are now reported properly, and downloads can be cancelled
 - Save decryption is now built into the app instead of running a separate executable
 - The updater no longer offers pre-releases
 - Dependency updates

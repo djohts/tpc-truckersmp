@@ -95,7 +95,6 @@ jobs:
           go build -o out/tpc.exe -v -trimpath -ldflags="-s -w -X github.com/djohts/tpc-truckersmp/constants.APP_VERSION=${TAG#v}" .
           cd out
           sha256sum tpc.exe > checksums.txt
-          printf '\n#### SHA256 Checksum\n```\n%s\n```\n' "$(cat checksums.txt)" >> "$RUNNER_TEMP/notes.md"
 
       - name: Move "Unreleased" under the new version
         if: ${{ !inputs.prerelease }}
