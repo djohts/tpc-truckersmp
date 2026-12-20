@@ -14,7 +14,7 @@ require (
 	github.com/creasty/defaults v1.11.1
 	github.com/djohts/decrypt-go v0.0.1
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/google/go-github/v90 v90.0.0
+	github.com/google/go-github/v93 v93.0.0
 	golang.org/x/sys v0.51.0
 	gopkg.in/yaml.v3 v3.0.1
 )
